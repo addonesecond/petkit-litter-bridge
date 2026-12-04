@@ -311,6 +311,17 @@ class Bridge:
                     with self.lock:
                         self.cloud.control(self.device, "clean", work_mode=0)
                     LOG.info("语音触发清理已下发")
+                    # 立刻掐掉小爱的抢答（如「没有可控制的猫砂盆」），
+                    # 不先查状态——少一次网络往返，抢在小爱开口前
+                    try:
+                        devices = self.tts.device_list()
+                        idx = item["speaker"] - 1
+                        if 0 <= idx < len(devices):
+                            self.tts.stop(devices[idx]["deviceID"])
+                            LOG.info("已打断小爱的抢答")
+                    except Exception as exc:  # noqa: BLE001
+                        LOG.debug("打断抢答失败: %s", exc)
+                    # 抢答打断了也不能静默，补一句自己的确认
                     self.tts.speak("好的，正在给猫铲屎",
                                    index=item["speaker"])
                     # 同一秒多个音箱都听到时，别重复执行
