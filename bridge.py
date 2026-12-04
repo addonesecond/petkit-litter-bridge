@@ -31,6 +31,7 @@ from typing import Any
 
 from bemfa_client import BemfaClient
 from petkit_client import PetkitCloud, PetkitError
+from xiaomi_tts import XiaomiTTS
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "config.json"
@@ -211,6 +212,19 @@ class Bridge:
         self.last_publish = 0.0
         self.lock = threading.Lock()
         self._stop = threading.Event()
+        # 小爱主动播报：绕开米家「其他平台设备」不能进自动化的限制
+        self.tts = None
+        self.last_alert_state = ""  # 上次播报过的异常状态，避免重复喊
+        if cfg.get("tts", {}).get("enabled"):
+            try:
+                self.tts = XiaomiTTS(
+                    cfg["tts"].get("token_path") or str(Path.home() / ".mi.token"),
+                    speaker_index=to_int(cfg["tts"].get("speaker_index", -1)),
+                )
+                LOG.info("小爱播报已启用，检测到 %d 台音箱", len(self.tts.device_list()))
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("小爱播报初始化失败（不影响其他功能）: %s", exc)
+                self.tts = None
 
     def start(self) -> None:
         self.cloud.login()
@@ -298,6 +312,34 @@ class Bridge:
         self.status.publish_state(msg)
         self.control.publish_state("on" if summary["cleaning"] else "off")
         LOG.debug("状态上报: %s", msg)
+        self._maybe_announce(summary)
+
+    def _maybe_announce(self, summary: dict) -> None:
+        """状态刚进入异常时让小爱主动播报一次，恢复后重新武装。"""
+        if not self.tts:
+            return
+        if summary["error"]:
+            state, text = "error", "猫砂盆故障，请检查"
+        elif summary["waste_full"]:
+            state, text = "waste_full", "猫砂盆该倒了，请及时清理"
+        elif summary["low_sand"]:
+            state, text = "low_sand", "猫砂盆缺砂了，请及时添加"
+        else:
+            # 恢复正常：重新武装，下次再异常还能播报
+            if self.last_alert_state:
+                LOG.info("猫砂盆状态恢复正常，播报已重新武装")
+            self.last_alert_state = ""
+            return
+        if state == self.last_alert_state:
+            return  # 同一个异常不重复播报
+        try:
+            if self.tts.speak(text):
+                self.last_alert_state = state
+                LOG.info("小爱已播报: %s", text)
+            else:
+                LOG.warning("小爱播报未成功: %s", text)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("小爱播报失败: %s", exc)
 
     def _serve_web(self) -> None:
         bridge = self
@@ -307,7 +349,24 @@ class Bridge:
                 pass
 
             def do_GET(self):  # noqa: N802
-                if self.path == "/api/status":
+                if self.path.startswith("/api/test-alert"):
+                    # 本地测试：模拟状态跳变触发播报，不改真机、不改巴法上报
+                    from urllib.parse import parse_qs, urlparse
+                    q = parse_qs(urlparse(self.path).query)
+                    state = q.get("state", ["waste_full"])[0]
+                    fake = {
+                        "error": 1 if state == "error" else 0,
+                        "waste_full": state == "waste_full",
+                        "low_sand": state == "low_sand",
+                        "cleaning": False,
+                        "today": 0,
+                    }
+                    bridge._maybe_announce(fake)
+                    body = json.dumps({"tested": state, "tts": bool(bridge.tts)},
+                                      ensure_ascii=False).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                elif self.path == "/api/status":
                     payload = {
                         "device": bridge.device,
                         "summary": bridge.last_summary,
