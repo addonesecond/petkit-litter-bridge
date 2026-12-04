@@ -21,7 +21,11 @@
   "tts": {
     "enabled": false,
     "token_path": "~/.mi.token",
-    "speaker_index": -1
+    "speaker_index": -1,
+    "quiet_hours": {
+      "start": "22:00",
+      "end": "08:00"
+    }
   },
   "voice": {
     "enabled": true,
