@@ -287,9 +287,17 @@ class Bridge:
 
         和 Sonos/xiaogpt 的「传话的」同理：第三方设备在米家选不上，
         但小爱云端会留下用户说的每句话，脚本读到就自己执行清理。
+
+        两种反馈模式（voice.feedback_mode）：
+          training —— 推荐。小爱训练计划已认领这句话，命中后由小爱自己
+                      说「好的，正在给猫铲屎」。脚本退到幕后，静默执行，
+                      不打断、不补话，避免两句撞在一起。
+          script   —— 兜底。没设训练时，脚本尝试打断小爱的自主回答并
+                      补一句确认。但百科式回答走独立播放通道，拦不住。
         """
         voice = self.cfg.get("voice", {})
         phrases = voice.get("phrases") or ["给猫铲屎", "铲屎", "清理猫砂", "猫砂盆清一下"]
+        feedback_mode = voice.get("feedback_mode", "training")
         interval = max(1, to_int(voice.get("poll_interval", 2)))
         # 启动时把当前最新的时间戳作为基线，避免把历史指令误触发
         try:
@@ -307,26 +315,18 @@ class Bridge:
                     query = item["query"]
                     if not any(p in query for p in phrases):
                         continue
-                    LOG.info("识别语音指令: %s（来自第 %d 台音箱）", query, item["speaker"])
-                    # ① 第一优先：立刻掐掉小爱的抢答（如「没有可控制的猫砂盆」）。
-                    #    不先查状态——少一次网络往返，抢在小爱开口前。
-                    #    这一步必须最先做，且不受清理下发成功与否影响。
-                    try:
-                        devices = self.tts.device_list()
-                        idx = item["speaker"] - 1
-                        if 0 <= idx < len(devices):
-                            self.tts.stop(devices[idx]["deviceID"])
-                            LOG.info("已打断小爱的抢答")
-                    except Exception as exc:  # noqa: BLE001
-                        LOG.debug("打断抢答失败: %s", exc)
+                    LOG.info("识别语音指令: %s（来自第 %d 台音箱，模式=%s）",
+                             query, item["speaker"], feedback_mode)
 
-                    # ② 下发清理。设备正忙（上一次没铲完）不算失败，
-                    #    但要给不同的语音反馈，别让用户以为没反应。
+                    # ① 清理指令最优先下发，保证「说完就在铲」——
+                    #    后面的打断/播报都要几秒，绝不能挡在动作前面。
                     feedback = "好的，正在给猫铲屎"
+                    need_feedback = False
                     try:
                         with self.lock:
                             if self.last_summary.get("cleaning"):
                                 feedback = "猫砂盆正在铲，稍等一下"
+                                need_feedback = True
                                 LOG.info("设备工作中，跳过重复清理")
                             else:
                                 self.cloud.control(self.device, "clean", work_mode=0)
@@ -335,21 +335,50 @@ class Bridge:
                         msg = str(exc)
                         if "2104" in msg or "operation" in msg.lower():
                             feedback = "猫砂盆正在铲，稍等一下"
+                            need_feedback = True
                             LOG.info("设备忙(2104)，跳过重复清理")
                         else:
                             feedback = "铲屎指令没发成功，稍后再试"
+                            need_feedback = True
                             LOG.warning("清理下发失败: %s", msg)
                             try:
                                 self.cloud.login()
                             except Exception:  # noqa: BLE001
                                 pass
 
-                    # ③ 补一句自己的确认（无论清理成功与否都要出声）
-                    try:
-                        self.tts.speak(feedback, index=item["speaker"])
-                        LOG.info("语音反馈: %s", feedback)
-                    except Exception as exc:  # noqa: BLE001
-                        LOG.warning("语音反馈失败: %s", exc)
+                    # ② 盲打断：小爱的百科式回答延迟几秒才生成，且走独立
+                    #    播放通道，is_playing 看不见、发一次 stop 又打空。
+                    #    连续几秒反复 pause，无论它何时开口都会被掐掉。
+                    #    training 模式下小爱已认领这句话、只说指定短句，无需打断。
+                    if feedback_mode != "training":
+                        try:
+                            devices = self.tts.device_list()
+                            idx = item["speaker"] - 1
+                            if 0 <= idx < len(devices):
+                                self.tts.silence(devices[idx]["deviceID"], timeout=6.0)
+                                LOG.info("已连续打断小爱的抢答（6 秒）")
+                        except Exception as exc:  # noqa: BLE001
+                            LOG.debug("打断抢答失败: %s", exc)
+
+                    # ③ 补播报。三种情况闭嘴，避免和小爱的回答叠在一起：
+                    #    a) training 模式——确认语由小爱训练说；
+                    #    b) 小爱把这句话识别成 LLM 大模型问答——它会自己
+                    #       念一大段，且走独立通道掐不断，脚本再插话只会更吵；
+                    #    c) 正常清理、无需提醒——不重复播报，保持安静。
+                    # 只有设备忙/失败这类异常，才值得让小爱出声提示。
+                    is_llm = item.get("answer_type") == "LLM"
+                    if is_llm:
+                        LOG.info("小爱识别为 LLM 长回答，脚本不插嘴（清理已下发）")
+                    elif feedback_mode == "training" and not need_feedback:
+                        LOG.info("静默模式：确认语由小爱训练说出，脚本不重复播报")
+                    elif not need_feedback:
+                        LOG.info("清理已执行，保持安静（不重复播报）")
+                    else:
+                        try:
+                            self.tts.speak(feedback, index=item["speaker"])
+                            LOG.info("语音反馈: %s", feedback)
+                        except Exception as exc:  # noqa: BLE001
+                            LOG.warning("语音反馈失败: %s", exc)
                     # 同一秒多个音箱都听到时，别重复执行
                     break
             except Exception as exc:  # noqa: BLE001
