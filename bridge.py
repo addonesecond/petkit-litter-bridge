@@ -233,6 +233,9 @@ class Bridge:
         self.control.start()
         self.status.start()
         threading.Thread(target=self._poll_loop, name="poll", daemon=True).start()
+        if self.tts and self.cfg.get("voice", {}).get("enabled", True):
+            threading.Thread(target=self._voice_loop, name="voice", daemon=True).start()
+            LOG.info("语音指令监听已启动：说「给猫铲屎」即可清理")
         self._serve_web()
 
     def stop(self) -> None:
@@ -279,6 +282,47 @@ class Bridge:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _voice_loop(self) -> None:
+        """轮询小爱云端的对话记录，识别「给猫铲屎」等口语指令。
+
+        和 Sonos/xiaogpt 的「传话的」同理：第三方设备在米家选不上，
+        但小爱云端会留下用户说的每句话，脚本读到就自己执行清理。
+        """
+        voice = self.cfg.get("voice", {})
+        phrases = voice.get("phrases") or ["给猫铲屎", "铲屎", "清理猫砂", "猫砂盆清一下"]
+        interval = max(1, to_int(voice.get("poll_interval", 2)))
+        # 启动时把当前最新的时间戳作为基线，避免把历史指令误触发
+        try:
+            initial = self.tts.get_latest_asks(limit=1)
+            last_time = initial[0]["time"] if initial else 0
+        except Exception:  # noqa: BLE001
+            last_time = int(time.time() * 1000)
+        LOG.info("语音监听基线时间: %s，命中短语: %s", last_time, "/".join(phrases))
+        while not self._stop.is_set():
+            try:
+                for item in self.tts.get_latest_asks(limit=5):
+                    if item["time"] <= last_time:
+                        continue
+                    last_time = max(last_time, item["time"])
+                    query = item["query"]
+                    if not any(p in query for p in phrases):
+                        continue
+                    LOG.info("识别语音指令: %s（来自第 %d 台音箱）", query, item["speaker"])
+                    with self.lock:
+                        self.cloud.control(self.device, "clean", work_mode=0)
+                    LOG.info("语音触发清理已下发")
+                    self.tts.speak("好的，正在给猫铲屎",
+                                   index=item["speaker"])
+                    # 同一秒多个音箱都听到时，别重复执行
+                    break
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("语音监听异常: %s", exc)
+                try:
+                    self.cloud.login()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._stop.wait(interval)
+
     def _poll_loop(self) -> None:
         interval = max(5, to_int(self.cfg["options"].get("poll_interval", 20)))
         while not self._stop.is_set():
@@ -321,7 +365,7 @@ class Bridge:
         if summary["error"]:
             state, text = "error", "猫砂盆故障，请检查"
         elif summary["waste_full"]:
-            state, text = "waste_full", "猫砂盆该倒了，请及时清理"
+            state, text = "waste_full", "猫砂盆的屎盆快满了，请及时清理"
         elif summary["low_sand"]:
             state, text = "low_sand", "猫砂盆缺砂了，请及时添加"
         else:
