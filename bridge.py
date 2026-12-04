@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""小佩猫砂盆 -> 米家 / 小爱音箱 桥接程序。
+
+链路：
+  小爱 -> 米家 -> 巴法云(cat006 开关) -> 本程序 -> 小佩云 -> 猫砂盆
+  小佩云 -> 本程序 -> 巴法云(cat004 传感器) -> 米家自动化 -> 小爱播报
+
+主题（必须严格以编号结尾，米家靠后缀识别设备类型）：
+  xxxx006  开关：on=清理一次 / off=停止 / on#1..4 = 清理/倒砂/除臭/铺砂
+  xxxx004  传感器：温度档上报状态（满仓/缺砂/清理中），供米家自动化触发
+
+用法：
+  python3 bridge.py --setup   # 交互式配置 + 自动发现设备 + 探测状态字段
+  python3 bridge.py --check   # 只读检查登录/设备/状态
+  python3 bridge.py           # 常驻运行
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from bemfa_client import BemfaClient
+from petkit_client import PetkitCloud, PetkitError
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = HERE / "config.json"
+LOG = logging.getLogger("bridge")
+LOG_BUFFER: deque[str] = deque(maxlen=120)
+
+# 小爱档位 -> 小佩动作
+GEAR_ACTIONS = {
+    1: ("clean", "清理"),
+    2: ("dump", "倒砂"),
+    3: ("deodor", "除臭"),
+    4: ("level", "铺砂"),
+}
+# 状态码 -> 上报给米家传感器温度的档位（整数，米家自动化按"温度高于 N"判断）
+STATUS_TEMP = {
+    "normal": 10,
+    "cleaning": 20,
+    "low_sand": 30,
+    "waste_full": 40,
+    "error": 50,
+}
+
+
+class BufferHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            LOG_BUFFER.append(f"{time.strftime('%H:%M:%S')} {record.levelname} {record.getMessage()}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def setup_logging(level: str = "INFO", log_file: str = "") -> None:
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(fmt)
+    root.addHandler(console)
+    root.addHandler(BufferHandler())
+    if log_file:
+        path = Path(log_file)
+        if not path.is_absolute():
+            path = HERE / path
+        root.addHandler(logging.FileHandler(path, encoding="utf-8"))
+        root.handlers[-1].setFormatter(fmt)
+
+
+def load_config(path: Path) -> dict:
+    if not path.exists():
+        raise SystemExit(f"找不到配置 {path}，请先运行 --setup")
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save_config(path: Path, config: dict) -> None:
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(config, handle, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def ask(prompt: str, default: str = "", secret: bool = False) -> str:
+    import getpass
+    suffix = f" [{default}]" if default else ""
+    value = getpass.getpass(prompt + suffix + ": ") if secret else input(prompt + suffix + ": ")
+    return value.strip() or default
+
+
+def make_client(cfg: dict) -> PetkitCloud:
+    p = cfg["petkit"]
+    return PetkitCloud(p["username"], p["password"], p.get("device_hint", ""))
+
+
+def resolve_device(cloud: PetkitCloud, cfg: dict, quiet: bool = False) -> dict:
+    p = cfg["petkit"]
+    device = cloud.resolve(
+        device_id=to_int(p.get("device_id")), device_type=p.get("device_type", ""))
+    if not quiet:
+        print(f"设备: {device['name']}  type={device['type']}  id={device['id']}")
+    return device
+
+
+def to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def do_setup(path: Path) -> None:
+    print("=== 小佩猫砂盆 -> 米家/小爱 桥接配置 ===\n")
+    print("注意：小佩账号单会话，脚本登录后手机 App 会被踢。")
+    print("      强烈建议注册小号，并在小佩 App 里把设备【共享】给小号。\n")
+    cfg = {
+        "petkit": {
+            "username": ask("小佩账号（手机号，小号）"),
+            "password": ask("小佩密码", secret=True),
+            "device_hint": ask("猫砂盆昵称关键词（可留空自动选）"),
+            "device_id": 0,
+            "device_type": "",
+        },
+        "bemfa": {
+            "uid": ask("巴法云私钥 UID"),
+            "control_topic": ask("控制主题（须以 006 结尾）", "cat006"),
+            "status_topic": ask("状态主题（须以 004 结尾）", "cat004"),
+        },
+        "options": {
+            "poll_interval": 20,
+            "command_delay": 1,
+            "web_port": 8766,
+            "log_level": "INFO",
+            "log_file": "bridge.log",
+        },
+    }
+    for key, suffix in (("control_topic", "006"), ("status_topic", "004")):
+        topic = cfg["bemfa"][key]
+        if not topic.endswith(suffix):
+            print(f"{key} 必须以 {suffix} 结尾，已自动补上")
+            cfg["bemfa"][key] = topic + suffix
+
+    cloud = make_client(cfg)
+    print("\n登录小佩云...")
+    cloud.login()
+    devices = cloud.candidates()
+    if not devices:
+        raise SystemExit("账号下没发现猫砂盆，确认设备已绑定且账号可访问")
+    print("\n发现设备：")
+    for i, item in enumerate(devices, 1):
+        print(f"  {i}. {item['name']}  type={item['type']}  id={item['id']}")
+    choice = ask("选择序号", "1")
+    try:
+        device = devices[int(choice) - 1]
+    except (ValueError, IndexError):
+        raise SystemExit("序号无效")
+    cfg["petkit"]["device_id"] = device["id"]
+    cfg["petkit"]["device_type"] = device["type"]
+
+    print("\n读取状态（探测字段映射）...")
+    try:
+        status = cloud.get_status(device)
+        summary = cloud.summary(status)
+        print("  状态摘要:", json.dumps(summary, ensure_ascii=False))
+        print("  原始字段数:", len(status))
+    except PetkitError as exc:
+        print("  状态读取失败（不影响配置）:", exc)
+
+    save_config(path, cfg)
+    print(f"\n配置已保存到 {path}（权限 600）")
+    print("下一步：在巴法云控制台创建这两个主题，再到米家『其他平台设备』同步。")
+
+
+def do_check(cfg: dict) -> None:
+    cloud = make_client(cfg)
+    cloud.login()
+    device = resolve_device(cloud, cfg)
+    status = cloud.get_status(device)
+    print("\n--- 状态摘要 ---")
+    print(json.dumps(cloud.summary(status), ensure_ascii=False, indent=2))
+    print("\n--- 原始状态（前 1500 字）---")
+    print(json.dumps(status, ensure_ascii=False, indent=2)[:1500])
+    print("\n检查完成，未下发任何控制指令。")
+
+
+class Bridge:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.cloud = make_client(cfg)
+        self.device: dict = {}
+        self.control = BemfaClient(
+            cfg["bemfa"]["uid"], cfg["bemfa"]["control_topic"], self.on_command)
+        self.status = BemfaClient(
+            cfg["bemfa"]["uid"], cfg["bemfa"]["status_topic"], self.on_status_echo)
+        self.last_summary: dict = {}
+        self.last_publish = 0.0
+        self.lock = threading.Lock()
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        self.cloud.login()
+        self.device = resolve_device(self.cloud, self.cfg, quiet=True)
+        LOG.info("桥接启动：%s (%s)", self.device["name"], self.device["type"])
+        self.control.start()
+        self.status.start()
+        threading.Thread(target=self._poll_loop, name="poll", daemon=True).start()
+        self._serve_web()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.control.stop()
+        self.status.stop()
+
+    def on_status_echo(self, message: str) -> None:
+        LOG.debug("状态主题回显（忽略）: %s", message)
+
+    def on_command(self, raw: str) -> None:
+        message = raw.strip()
+        action = ""
+        note = ""
+        if message == "on":
+            action, note = "clean", "清理"
+        elif message == "off":
+            action, note = "stop", "停止"
+        elif message.startswith("on#"):
+            gear = to_int(message.split("#", 1)[1])
+            if gear in GEAR_ACTIONS:
+                action, label = GEAR_ACTIONS[gear]
+                note = f"{label}（{gear} 档）"
+            else:
+                LOG.warning("未知档位: %s", message)
+                return
+        else:
+            LOG.warning("未知指令: %s", message)
+            return
+
+        delay = to_int(self.cfg["options"].get("command_delay", 1))
+        if delay:
+            time.sleep(delay)
+        with self.lock:
+            try:
+                # 官方库的停止动作固定传 CLEANING(0)，不是 workProcess 值
+                self.cloud.control(self.device, action, work_mode=0)
+                LOG.info("已执行小爱指令: %s -> %s", message, note)
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("执行指令 %s 失败: %s", message, exc)
+                # 会话失效时重登一次，下条指令可恢复
+                try:
+                    self.cloud.login()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _poll_loop(self) -> None:
+        interval = max(5, to_int(self.cfg["options"].get("poll_interval", 20)))
+        while not self._stop.is_set():
+            try:
+                status = self.cloud.get_status(self.device)
+                summary = self.cloud.summary(status)
+                with self.lock:
+                    self.last_summary = summary
+                self._publish_status(summary)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("轮询失败: %s", exc)
+                try:
+                    self.cloud.login()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._stop.wait(interval)
+
+    def _publish_status(self, summary: dict) -> None:
+        if summary["error"]:
+            temp = STATUS_TEMP["error"]
+        elif summary["waste_full"]:
+            temp = STATUS_TEMP["waste_full"]
+        elif summary["low_sand"]:
+            temp = STATUS_TEMP["low_sand"]
+        elif summary["cleaning"]:
+            temp = STATUS_TEMP["cleaning"]
+        else:
+            temp = STATUS_TEMP["normal"]
+        # 巴法 004 传感器：temp 用档位编码，humidity 放今日如厕次数
+        msg = f'{{"temp":{temp},"humidity":{summary["today"]}}}'
+        self.status.publish_state(msg)
+        self.control.publish_state("on" if summary["cleaning"] else "off")
+        LOG.debug("状态上报: %s", msg)
+
+    def _serve_web(self) -> None:
+        bridge = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # 静音
+                pass
+
+            def do_GET(self):  # noqa: N802
+                if self.path == "/api/status":
+                    payload = {
+                        "device": bridge.device,
+                        "summary": bridge.last_summary,
+                        "bemfa_control": bridge.control.connected,
+                        "bemfa_status": bridge.status.connected,
+                        "logs": list(LOG_BUFFER)[-40:],
+                    }
+                    body = json.dumps(payload, ensure_ascii=False).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                else:
+                    body = ("小佩猫砂盆桥接运行中。状态见 /api/status").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        port = to_int(self.cfg["options"].get("web_port", 8766))
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        LOG.info("状态页 http://127.0.0.1:%d", port)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="小佩猫砂盆 -> 米家/小爱 桥接")
+    parser.add_argument("--setup", action="store_true", help="交互式配置")
+    parser.add_argument("--check", action="store_true", help="只读检查")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    args = parser.parse_args()
+
+    if args.setup:
+        do_setup(args.config)
+        return
+    cfg = load_config(args.config)
+    setup_logging(cfg["options"].get("log_level", "INFO"), cfg["options"].get("log_file", ""))
+    if args.check:
+        do_check(cfg)
+        return
+
+    bridge = Bridge(cfg)
+    def handle_signal(signum, frame):  # noqa: ARG001
+        LOG.info("收到退出信号，正在停止")
+        bridge.stop()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    bridge.start()
+    while True:
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
