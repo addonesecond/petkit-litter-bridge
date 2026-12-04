@@ -162,10 +162,29 @@ class XiaomiTTS:
             return False
 
     def stop(self, device_id):
-        """打断当前播放（掐掉小爱的抢答）。"""
+        """停止当前播放。"""
         ok, _ = self.ubus(device_id, "player_play_operation", "mediaplayer",
                           {"action": "stop", "media": "app_ios"})
         return ok
+
+    def pause(self, device_id):
+        """暂停当前播放（实测能掐掉小爱 mibrain 通道的 TTS）。"""
+        ok, _ = self.ubus(device_id, "player_play_operation", "mediaplayer",
+                          {"action": "pause", "media": "app_ios"})
+        return ok
+
+    def silence(self, device_id, timeout=3.0):
+        """连续 pause 一段时间，掐掉小爱随时可能开始的抢答。
+
+        云端对话记录比音箱开口早好几秒，且百科式回答走独立播放通道，
+        is_playing 根本看不见。唯一稳妥的办法是「盲打」——在识别后的
+        几秒内每隔 0.3 秒发一次 pause，无论它什么时候开口都会被掐掉。
+        pause 对空闲音箱无副作用（实测返回 code 0 且不产生声音）。
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.pause(device_id)
+            time.sleep(0.3)
 
     def get_latest_asks(self, limit=5, speaker_index=-1):
         """读小爱听见的语音指令。
@@ -210,12 +229,19 @@ class XiaomiTTS:
             for rec in records:
                 answers = rec.get("answers") or []
                 text = ""
+                answer_type = ""
                 if answers and isinstance(answers[0], dict):
-                    text = (answers[0].get("tts") or {}).get("text", "")
+                    first = answers[0]
+                    answer_type = first.get("type", "")
+                    text = (first.get("tts") or {}).get("text", "")
+                    # 大模型问答（type=LLM）没有 tts 字段，文案在 llm.text
+                    if not text and answer_type == "LLM":
+                        text = (first.get("llm") or {}).get("text", "")
                 out.append({
                     "time": int(rec.get("time", 0)),
                     "query": rec.get("query", ""),
                     "answer": text,
+                    "answer_type": answer_type,
                     "speaker": i,
                 })
         out.sort(key=lambda x: x["time"], reverse=True)
