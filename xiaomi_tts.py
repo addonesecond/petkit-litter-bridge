@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""小爱音箱 TTS 播报（零依赖，标准库实现）。
+
+复用 Sonos 项目留下的 ~/.mi.token，走小米 MiNA 云接口 api2.mina.mi.com，
+绕开「米家自动化里选不上其他平台设备」的限制——脚本直接让小爱说话。
+
+用法：
+    python3 xiaomi_tts.py --list                    # 列出账号下的小爱音箱
+    python3 xiaomi_tts.py "猫砂盆该倒了"             # 向所有音箱播报
+    python3 xiaomi_tts.py "猫砂盆该倒了" --index 1   # 只向第 1 台播报
+
+作为库：
+    from xiaomi_tts import XiaomiTTS
+    tts = XiaomiTTS()
+    tts.speak("猫砂盆该倒了")
+"""
+import argparse
+import base64
+import hashlib
+import json
+import random
+import string
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+TOKEN_PATH = Path.home() / ".mi.token"
+MINA_BASE = "https://api2.mina.mi.com"
+ACCOUNT_BASE = "https://account.xiaomi.com/pass/"
+UA_MINA = (
+    "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) "
+    "Alamofire/6.0.103 MICO/iOSApp/appStore/6.0.103"
+)
+UA_LOGIN = (
+    "APP/com.xiaomi.mihome APPV/11.3.203 iosPassportSDK/4.2.50 "
+    "iOS/26.3.1 MK/aVBob25lMTcsMg== DEVT/aVBob25l DEVS/aU9T "
+    "BRA/QXBwbGU= L/zh_CN"
+)
+SID = "micoapi"
+
+
+def random_str(length=30):
+    chars = string.ascii_letters + string.digits
+    return "".join(random.choice(chars) for _ in range(length))
+
+
+class XiaomiTTS:
+    def __init__(self, token_path=TOKEN_PATH, speaker_index=-1):
+        self.token_path = Path(str(token_path).replace("~", str(Path.home()), 1))
+        self.speaker_index = speaker_index
+        self.data = json.loads(self.token_path.read_text())
+        self.user_id = str(self.data["userId"])
+        self.service_token = self.data[SID][1]
+        self._devices = None
+
+    def refresh_token(self):
+        """用长期 passToken 免密换新 serviceToken（serviceToken 有时效，会过期）。"""
+        cookies = {
+            "sdkVersion": "3.9",
+            "deviceId": self.data["deviceId"],
+            "userId": str(self.data["userId"]),
+            "passToken": self.data["passToken"],
+        }
+        headers = {
+            "User-Agent": UA_LOGIN,
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items()),
+        }
+        url = ACCOUNT_BASE + f"serviceLogin?sid={SID}&_json=true"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read().decode("utf-8", "replace")
+        if raw.startswith("&&&START&&&"):
+            raw = raw[len("&&&START&&&"):]
+        resp = json.loads(raw)
+        if resp.get("code") != 0:
+            raise RuntimeError(f"小米免密换票失败: {resp.get('description', resp.get('code'))}")
+        nsec = f"nonce={resp['nonce']}&{resp['ssecurity']}"
+        sign = base64.b64encode(hashlib.sha1(nsec.encode()).digest()).decode()
+        loc = resp["location"] + "&clientSign=" + urllib.parse.quote(sign)
+        req = urllib.request.Request(loc, headers={"User-Agent": UA_LOGIN})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            new = r.headers.get("serviceToken") or r.headers.get("Set-Cookie", "")
+        new = str(new)
+        if "serviceToken=" in new:
+            new = new.split(";")[0].split("serviceToken=", 1)[1]
+        if len(new) < 100:
+            raise RuntimeError("换到的 serviceToken 长度异常")
+        self.data[SID] = [resp["ssecurity"], new]
+        self.service_token = new
+        self.token_path.write_text(json.dumps(self.data, indent=2))
+        self.token_path.chmod(0o600)
+
+    def request(self, uri, payload=None, _retry=True):
+        req_id = "app_ios_" + random_str(30)
+        if payload is None:
+            url = MINA_BASE + uri + "&requestId=" + req_id
+            body = None
+        else:
+            url = MINA_BASE + uri
+            payload = dict(payload)
+            payload["requestId"] = req_id
+            body = json.dumps(payload).encode()
+        headers = {"User-Agent": UA_MINA}
+        cookies = f"userId={self.user_id}; serviceToken={self.service_token}"
+        headers["Cookie"] = cookies
+        if body is not None:
+            # MiNA 接口用 form-urlencoded 提交字段
+            body = urllib.parse.urlencode(payload).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method="GET" if body is None else "POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            # token 过期（401）自动刷新一次再重试
+            if e.code == 401 and _retry:
+                self.refresh_token()
+                self._devices = None
+                return self.request(uri, payload, _retry=False)
+            raise RuntimeError(f"MiNA {e.code}: {detail}") from e
+
+    def device_list(self):
+        if self._devices is None:
+            result = self.request("/admin/v2/device_list?master=0")
+            if result.get("code") != 0:
+                raise RuntimeError(f"设备列表失败: {result}")
+            self._devices = result.get("data") or []
+        return self._devices
+
+    def ubus(self, device_id, method, path, message):
+        result = self.request("/remote/ubus", {
+            "deviceId": device_id,
+            "message": json.dumps(message),
+            "method": method,
+            "path": path,
+        })
+        return result.get("code") == 0, result
+
+    def speak(self, text, index=-1):
+        """向指定音箱（1-based）播报，index=-1 表示所有支持云端 TTS 的音箱。"""
+        devices = self.device_list()
+        if not devices:
+            raise RuntimeError("账号下没有小爱音箱")
+        ok_any = False
+        for i, dev in enumerate(devices, 1):
+            caps = dev.get("capabilities") or {}
+            if index == -1 and not caps.get("yunduantts"):
+                continue
+            if index not in (-1, i):
+                continue
+            did = dev["deviceID"]
+            ok, resp = self.ubus(did, "text_to_speech", "mibrain", {"text": text})
+            print(f"  [{i}] {dev.get('name', did)} -> {'成功' if ok else resp}")
+            ok_any = ok_any or ok
+            if index != -1:
+                break
+        return ok_any
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("text", nargs="?", help="要播报的文字")
+    ap.add_argument("--list", action="store_true", help="列出小爱音箱")
+    ap.add_argument("--index", type=int, default=-1, help="只向第 N 台播报（从 1 开始）")
+    args = ap.parse_args()
+    tts = XiaomiTTS()
+    if args.list or not args.text:
+        for i, d in enumerate(tts.device_list(), 1):
+            caps = d.get("capabilities") or {}
+            print(f"[{i}] {d.get('name')} hardware={d.get('hardware')} "
+                  f"deviceID={d.get('deviceID')} TTS={'支持' if caps.get('yunduantts') else '不支持'}")
+        return
+    print(f"播报: {args.text}")
+    if not tts.speak(args.text, args.index):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
