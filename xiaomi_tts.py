@@ -147,6 +147,26 @@ class XiaomiTTS:
         })
         return result.get("code") == 0, result
 
+    def is_playing(self, device_id):
+        """判断音箱是否正在播音（小爱的抢答 TTS 也算）。"""
+        ok, resp = self.ubus(device_id, "player_get_play_status", "mediaplayer",
+                             {"media": "app_ios"})
+        if not ok:
+            return False
+        try:
+            data = resp.get("data") or {}
+            info = data.get("info") or "{}"
+            status = json.loads(info).get("status", -1) if isinstance(info, str) else -1
+            return status == 1
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    def stop(self, device_id):
+        """打断当前播放（掐掉小爱的抢答）。"""
+        ok, _ = self.ubus(device_id, "player_play_operation", "mediaplayer",
+                          {"action": "stop", "media": "app_ios"})
+        return ok
+
     def get_latest_asks(self, limit=5, speaker_index=-1):
         """读小爱听见的语音指令。
 
