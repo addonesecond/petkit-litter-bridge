@@ -31,6 +31,7 @@
       "清理猫砂",
       "猫砂盆清一下"
     ],
-    "poll_interval": 1
+    "poll_interval": 1,
+    "feedback_mode": "training"
   }
 }
