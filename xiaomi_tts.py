@@ -6,13 +6,15 @@
 
 用法：
     python3 xiaomi_tts.py --list                    # 列出账号下的小爱音箱
-    python3 xiaomi_tts.py "猫砂盆该倒了"             # 向所有音箱播报
-    python3 xiaomi_tts.py "猫砂盆该倒了" --index 1   # 只向第 1 台播报
+    python3 xiaomi_tts.py --asks                    # 列出最近的用户语音指令
+    python3 xiaomi_tts.py "猫砂盆的屎盆快满了，请及时清理"  # 向所有音箱播报
+    python3 xiaomi_tts.py "猫砂盆的屎盆快满了，请及时清理" --index 1  # 只向第 1 台播报
 
 作为库：
     from xiaomi_tts import XiaomiTTS
     tts = XiaomiTTS()
-    tts.speak("猫砂盆该倒了")
+    tts.speak("猫砂盆的屎盆快满了，请及时清理")
+    tts.get_latest_asks()   # 读小爱听见的话，[{time, query}, ...]
 """
 import argparse
 import base64
@@ -21,6 +23,7 @@ import json
 import random
 import string
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +31,10 @@ from pathlib import Path
 
 TOKEN_PATH = Path.home() / ".mi.token"
 MINA_BASE = "https://api2.mina.mi.com"
+CONVERSATION_API = (
+    "https://userprofile.mina.mi.com/device_profile/v2/conversation"
+    "?source=dialogu&hardware={hardware}&timestamp={timestamp}&limit={limit}"
+)
 ACCOUNT_BASE = "https://account.xiaomi.com/pass/"
 UA_MINA = (
     "MiHome/6.0.103 (com.xiaomi.mihome; build:6.0.103.1; iOS 14.4.0) "
@@ -140,6 +147,60 @@ class XiaomiTTS:
         })
         return result.get("code") == 0, result
 
+    def get_latest_asks(self, limit=5, speaker_index=-1):
+        """读小爱听见的语音指令。
+
+        返回按时间倒序的 [{time, query, answers}, ...]，time 是毫秒时间戳。
+        speaker_index=-1 读所有支持对话记录的音箱（合并去重）。
+        这就是 Sonos/xiaogpt 那套「传话的」原理：小爱云端留着你说的每句话。
+        """
+        devices = self.device_list()
+        out = []
+        for i, dev in enumerate(devices, 1):
+            if speaker_index not in (-1, i):
+                continue
+            hardware = dev.get("hardware", "")
+            did = dev["deviceID"]
+            url = CONVERSATION_API.format(
+                hardware=hardware,
+                timestamp=int(time.time() * 1000),
+                limit=limit,
+            )
+            cookie = (f"deviceId={did}; serviceToken={self.service_token}; "
+                      f"userId={self.user_id}")
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA_MINA, "Cookie": cookie})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    result = json.loads(r.read().decode())
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    self.refresh_token()
+                    self._devices = None
+                    return self.get_latest_asks(limit, speaker_index)
+                continue
+            except Exception:  # noqa: BLE001
+                continue
+            if result.get("code") != 0 or not result.get("data"):
+                continue
+            try:
+                records = json.loads(result["data"]).get("records", [])
+            except (ValueError, TypeError):
+                continue
+            for rec in records:
+                answers = rec.get("answers") or []
+                text = ""
+                if answers and isinstance(answers[0], dict):
+                    text = (answers[0].get("tts") or {}).get("text", "")
+                out.append({
+                    "time": int(rec.get("time", 0)),
+                    "query": rec.get("query", ""),
+                    "answer": text,
+                    "speaker": i,
+                })
+        out.sort(key=lambda x: x["time"], reverse=True)
+        return out
+
     def speak(self, text, index=-1):
         """向指定音箱（1-based）播报，index=-1 表示所有支持云端 TTS 的音箱。"""
         devices = self.device_list()
@@ -165,14 +226,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("text", nargs="?", help="要播报的文字")
     ap.add_argument("--list", action="store_true", help="列出小爱音箱")
+    ap.add_argument("--asks", action="store_true", help="列出最近的用户语音指令")
     ap.add_argument("--index", type=int, default=-1, help="只向第 N 台播报（从 1 开始）")
     args = ap.parse_args()
     tts = XiaomiTTS()
-    if args.list or not args.text:
+    if args.list or (not args.text and not args.asks):
         for i, d in enumerate(tts.device_list(), 1):
             caps = d.get("capabilities") or {}
             print(f"[{i}] {d.get('name')} hardware={d.get('hardware')} "
                   f"deviceID={d.get('deviceID')} TTS={'支持' if caps.get('yunduantts') else '不支持'}")
+        return
+    if args.asks:
+        for item in tts.get_latest_asks():
+            print(f"[{item['speaker']}] {item['time']} 你说: {item['query']}  "
+                  f"/ 小爱答: {item['answer']}")
         return
     print(f"播报: {args.text}")
     if not tts.speak(args.text, args.index):
