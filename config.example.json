@@ -1,0 +1,21 @@
+{
+  "petkit": {
+    "username": "小佩账号手机号（强烈建议用共享了设备的小号）",
+    "password": "小佩密码",
+    "device_hint": "猫砂盆昵称关键词，可留空",
+    "device_id": 0,
+    "device_type": ""
+  },
+  "bemfa": {
+    "uid": "巴法云控制台的私钥 UID",
+    "control_topic": "cat006（必须以 006 结尾，米家识别为开关）",
+    "status_topic": "cat004（必须以 004 结尾，米家识别为传感器）"
+  },
+  "options": {
+    "poll_interval": 20,
+    "command_delay": 1,
+    "web_port": 8766,
+    "log_level": "INFO",
+    "log_file": "bridge.log"
+  }
+}
