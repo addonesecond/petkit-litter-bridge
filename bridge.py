@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -215,6 +216,12 @@ class Bridge:
         # 小爱主动播报：绕开米家「其他平台设备」不能进自动化的限制
         self.tts = None
         self.last_alert_state = ""  # 上次播报过的异常状态，避免重复喊
+        self.quiet_hours = self._parse_quiet_hours(
+            cfg.get("tts", {}).get("quiet_hours"))  # 夜间静音时段 (起,止) 分钟
+        self._quiet_logged_state = ""  # 静音期已记过日志的异常，防止刷屏
+        if self.quiet_hours:
+            LOG.info("夜间静音已启用: %02d:%02d - %02d:%02d 的主动播报不出声",
+                     *self._hhmm(self.quiet_hours[0]), *self._hhmm(self.quiet_hours[1]))
         if cfg.get("tts", {}).get("enabled"):
             try:
                 self.tts = XiaomiTTS(
@@ -442,6 +449,13 @@ class Bridge:
             return
         if state == self.last_alert_state:
             return  # 同一个异常不重复播报
+        # 夜间静音：不出声也不标记已播报，等静音期结束后补播一次
+        if self._in_quiet_hours():
+            if self._quiet_logged_state != state:
+                LOG.info("夜间静音时段，暂缓播报: %s", text)
+                self._quiet_logged_state = state
+            return
+        self._quiet_logged_state = ""
         try:
             if self.tts.speak(text):
                 self.last_alert_state = state
@@ -450,6 +464,51 @@ class Bridge:
                 LOG.warning("小爱播报未成功: %s", text)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("小爱播报失败: %s", exc)
+
+    # ---- 夜间静音时段 ----
+
+    @staticmethod
+    def _hhmm(minutes: int) -> tuple:
+        return minutes // 60, minutes % 60
+
+    @staticmethod
+    def _parse_hhmm(text: str) -> int:
+        parts = str(text).strip().split(":")
+        if len(parts) != 2:
+            raise ValueError(f"时间格式应为 HH:MM，收到: {text!r}")
+        hour, minute = int(parts[0]), int(parts[1])
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError(f"时间超出范围: {text!r}")
+        return hour * 60 + minute
+
+    def _parse_quiet_hours(self, spec) -> tuple | None:
+        """解析 tts.quiet_hours：{"start":"22:00","end":"08:00"} 或 "22:00-08:00"。"""
+        if not spec:
+            return None
+        try:
+            if isinstance(spec, dict):
+                start = self._parse_hhmm(spec["start"])
+                end = self._parse_hhmm(spec["end"])
+            else:
+                start_s, end_s = str(spec).split("-")
+                start, end = self._parse_hhmm(start_s), self._parse_hhmm(end_s)
+        except (KeyError, ValueError) as exc:
+            LOG.warning("quiet_hours 配置无效，静音时段未启用: %s", exc)
+            return None
+        if start == end:
+            return None  # 起止相同视为未启用
+        return (start, end)
+
+    def _in_quiet_hours(self, now=None) -> bool:
+        """当前时间是否处于静音时段（支持跨零点，如 22:00-08:00）。"""
+        if not self.quiet_hours:
+            return False
+        start, end = self.quiet_hours
+        now = now or datetime.now()
+        cur = now.hour * 60 + now.minute
+        if start < end:
+            return start <= cur < end
+        return cur >= start or cur < end  # 跨零点
 
     def _serve_web(self) -> None:
         bridge = self
