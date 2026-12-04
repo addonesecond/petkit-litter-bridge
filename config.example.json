@@ -22,5 +22,15 @@
     "enabled": false,
     "token_path": "~/.mi.token",
     "speaker_index": -1
+  },
+  "voice": {
+    "enabled": true,
+    "phrases": [
+      "给猫铲屎",
+      "铲屎",
+      "清理猫砂",
+      "猫砂盆清一下"
+    ],
+    "poll_interval": 2
   }
 }
