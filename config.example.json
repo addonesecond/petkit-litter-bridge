@@ -17,5 +17,10 @@
     "web_port": 8766,
     "log_level": "INFO",
     "log_file": "bridge.log"
+  },
+  "tts": {
+    "enabled": false,
+    "token_path": "~/.mi.token",
+    "speaker_index": -1
   }
 }
