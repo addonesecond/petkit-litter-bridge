@@ -120,11 +120,14 @@ python3 xiaomi_tts.py --list   # 账号下的音箱编号
 "tts": {
   "enabled": true,
   "token_path": "~/.mi.token",
-  "speaker_index": -1
+  "speaker_index": -1,
+  "quiet_hours": { "start": "22:00", "end": "08:00" }
 }
 ```
 
 `speaker_index` 填 `-1` 表示所有支持云端 TTS 的音箱；填 `1`/`2`/`3` 只播报指定音箱（顺序见 `python3 xiaomi_tts.py --list`）。serviceToken 过期时 `xiaomi_tts.py` 会用 passToken 自动刷新。
+
+**夜间静音（quiet_hours）**：该时段内满仓/缺砂/故障的主动播报不出声（支持跨零点，如 22:00-08:00）。被静音压下的提醒不会丢——静音期结束后的第一轮轮询会补播一次，同一异常也只补这一声。你主动喊的「给猫铲屎」不受影响，深夜照样能铲。留空或不配即 24 小时播报。
 
 **测试播报**：
 
