@@ -308,11 +308,9 @@ class Bridge:
                     if not any(p in query for p in phrases):
                         continue
                     LOG.info("识别语音指令: %s（来自第 %d 台音箱）", query, item["speaker"])
-                    with self.lock:
-                        self.cloud.control(self.device, "clean", work_mode=0)
-                    LOG.info("语音触发清理已下发")
-                    # 立刻掐掉小爱的抢答（如「没有可控制的猫砂盆」），
-                    # 不先查状态——少一次网络往返，抢在小爱开口前
+                    # ① 第一优先：立刻掐掉小爱的抢答（如「没有可控制的猫砂盆」）。
+                    #    不先查状态——少一次网络往返，抢在小爱开口前。
+                    #    这一步必须最先做，且不受清理下发成功与否影响。
                     try:
                         devices = self.tts.device_list()
                         idx = item["speaker"] - 1
@@ -321,9 +319,37 @@ class Bridge:
                             LOG.info("已打断小爱的抢答")
                     except Exception as exc:  # noqa: BLE001
                         LOG.debug("打断抢答失败: %s", exc)
-                    # 抢答打断了也不能静默，补一句自己的确认
-                    self.tts.speak("好的，正在给猫铲屎",
-                                   index=item["speaker"])
+
+                    # ② 下发清理。设备正忙（上一次没铲完）不算失败，
+                    #    但要给不同的语音反馈，别让用户以为没反应。
+                    feedback = "好的，正在给猫铲屎"
+                    try:
+                        with self.lock:
+                            if self.last_summary.get("cleaning"):
+                                feedback = "猫砂盆正在铲，稍等一下"
+                                LOG.info("设备工作中，跳过重复清理")
+                            else:
+                                self.cloud.control(self.device, "clean", work_mode=0)
+                                LOG.info("语音触发清理已下发")
+                    except Exception as exc:  # noqa: BLE001
+                        msg = str(exc)
+                        if "2104" in msg or "operation" in msg.lower():
+                            feedback = "猫砂盆正在铲，稍等一下"
+                            LOG.info("设备忙(2104)，跳过重复清理")
+                        else:
+                            feedback = "铲屎指令没发成功，稍后再试"
+                            LOG.warning("清理下发失败: %s", msg)
+                            try:
+                                self.cloud.login()
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                    # ③ 补一句自己的确认（无论清理成功与否都要出声）
+                    try:
+                        self.tts.speak(feedback, index=item["speaker"])
+                        LOG.info("语音反馈: %s", feedback)
+                    except Exception as exc:  # noqa: BLE001
+                        LOG.warning("语音反馈失败: %s", exc)
                     # 同一秒多个音箱都听到时，别重复执行
                     break
             except Exception as exc:  # noqa: BLE001
