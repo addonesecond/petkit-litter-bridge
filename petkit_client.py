@@ -264,8 +264,21 @@ class PetkitCloud:
                                    "full", "wasteBinFull", "trashFull"))
         low_sand = self._find(status, ("sandLack", "lackSand", "lowSand", "sandLow",
                                        "lack_sand"))
-        error = self._find(status, ("petError", "errorCode", "error_code",
-                                    "errCode", "errorLevel", "fault"))
+        # T4 真机：state.petError=False 是布尔占位，若放在最前面会被 _find
+        # 命中，吞掉后面的 errorCode=full，导致满仓故障被误判成 error=0。
+        # 满仓/缺砂有 waste_full / low_sand 单独表达，不算"故障"，否则
+        # "屎盆满了"会被笼统的"故障"提示盖掉。
+        error_code = self._find(status, ("errorCode", "error_code", "errCode", "fault"))
+        # 注意：petError 在 T4 上是「猫在盆里/传感器瞬时状态」，清理过程中
+        # 常为 True，不代表设备故障。只有明确的 errorCode 才算故障。
+        known_states = ("", "normal", "ok", "full", "lacksand", "lowsand")
+
+        def _is_fault(value: Any) -> bool:
+            if value in (None, "", False, 0, "0"):
+                return False
+            return str(value).strip().lower() not in known_states
+
+        error = to_int(error_code, 1) or 1 if _is_fault(error_code) else 0
         online = self._find(status, ("online", "isOnline", "onlineStatus"))
         today = self._find(status, ("inTimes", "todayTimes", "todayCount",
                                     "toiletTimes", "useTimes", "usedTimes",
