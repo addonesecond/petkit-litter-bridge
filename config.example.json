@@ -24,7 +24,7 @@
     "speaker_index": -1,
     "quiet_hours": {
       "start": "22:00",
-      "end": "08:00"
+      "end": "07:00"
     }
   },
   "voice": {
