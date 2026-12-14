@@ -215,6 +215,7 @@ class Bridge:
         self._stop = threading.Event()
         # 小爱主动播报：绕开米家「其他平台设备」不能进自动化的限制
         self.tts = None
+        self._tts_lock = threading.Lock()
         self.last_alert_state = ""  # 上次播报过的异常状态，避免重复喊
         self.quiet_hours = self._parse_quiet_hours(
             cfg.get("tts", {}).get("quiet_hours"))  # 夜间静音时段 (起,止) 分钟
@@ -222,16 +223,34 @@ class Bridge:
         if self.quiet_hours:
             LOG.info("夜间静音已启用: %02d:%02d - %02d:%02d 的主动播报不出声",
                      *self._hhmm(self.quiet_hours[0]), *self._hhmm(self.quiet_hours[1]))
-        if cfg.get("tts", {}).get("enabled"):
+        self._tts_enabled = bool(cfg.get("tts", {}).get("enabled"))
+        if self._tts_enabled:
+            self._init_tts()
+
+    def _init_tts(self) -> bool:
+        """建立小爱客户端；失败不放弃，后续轮询会自动重试。
+
+        启动时一次网络抖动（Connection refused）过去会令 self.tts 永久为
+        None，连带语音监听线程都不启动——喊「给猫铲屎」只有小爱训练在答，
+        脚本却毫无动作。这里把初始化做成可重试的。
+        """
+        with self._tts_lock:
+            if self.tts is not None:
+                return True
             try:
-                self.tts = XiaomiTTS(
-                    cfg["tts"].get("token_path") or str(Path.home() / ".mi.token"),
-                    speaker_index=to_int(cfg["tts"].get("speaker_index", -1)),
+                cfg = self.cfg.get("tts", {})
+                client = XiaomiTTS(
+                    cfg.get("token_path") or str(Path.home() / ".mi.token"),
+                    speaker_index=to_int(cfg.get("speaker_index", -1)),
                 )
-                LOG.info("小爱播报已启用，检测到 %d 台音箱", len(self.tts.device_list()))
+                count = len(client.device_list())  # 顺带验证 token 可用
+                self.tts = client
+                LOG.info("小爱播报已启用，检测到 %d 台音箱", count)
+                return True
             except Exception as exc:  # noqa: BLE001
-                LOG.warning("小爱播报初始化失败（不影响其他功能）: %s", exc)
+                LOG.warning("小爱客户端暂不可用（稍后自动重试）: %s", exc)
                 self.tts = None
+                return False
 
     def start(self) -> None:
         self.cloud.login()
@@ -240,7 +259,9 @@ class Bridge:
         self.control.start()
         self.status.start()
         threading.Thread(target=self._poll_loop, name="poll", daemon=True).start()
-        if self.tts and self.cfg.get("voice", {}).get("enabled", True):
+        # 语音监听无条件启动：即使此刻小爱客户端没建起来，线程也会在
+        # 循环里持续重试，不再因为一次启动抖动就永久失聪。
+        if self._tts_enabled and self.cfg.get("voice", {}).get("enabled", True):
             threading.Thread(target=self._voice_loop, name="voice", daemon=True).start()
             LOG.info("语音指令监听已启动：说「给猫铲屎」即可清理")
         self._serve_web()
@@ -314,6 +335,9 @@ class Bridge:
             last_time = int(time.time() * 1000)
         LOG.info("语音监听基线时间: %s，命中短语: %s", last_time, "/".join(phrases))
         while not self._stop.is_set():
+            if self.tts is None and not self._init_tts():
+                self._stop.wait(min(max(interval, 5), 30))
+                continue
             try:
                 for item in self.tts.get_latest_asks(limit=5):
                     if item["time"] <= last_time:
@@ -335,6 +359,12 @@ class Bridge:
                                 feedback = "猫砂盆正在铲，稍等一下"
                                 need_feedback = True
                                 LOG.info("设备工作中，跳过重复清理")
+                            elif self.last_summary.get("waste_full"):
+                                # T4 满仓时硬件保护会拒绝清理，接口仍回 success。
+                                # 不再下发假指令，直接告诉用户先倒垃圾。
+                                feedback = "屎盆满了，先倒垃圾，再喊我铲"
+                                need_feedback = True
+                                LOG.info("集便仓已满，跳过清理下发并提示先倒垃圾")
                             else:
                                 self.cloud.control(self.device, "clean", work_mode=0)
                                 LOG.info("语音触发清理已下发")
@@ -390,6 +420,8 @@ class Bridge:
                     break
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("语音监听异常: %s", exc)
+                # 小爱侧异常时丢弃客户端，下一轮重建；同时小佩重登一次。
+                self.tts = None
                 try:
                     self.cloud.login()
                 except Exception:  # noqa: BLE001
@@ -433,7 +465,9 @@ class Bridge:
 
     def _maybe_announce(self, summary: dict) -> None:
         """状态刚进入异常时让小爱主动播报一次，恢复后重新武装。"""
-        if not self.tts:
+        if not self._tts_enabled:
+            return
+        if self.tts is None and not self._init_tts():
             return
         if summary["error"]:
             state, text = "error", "猫砂盆故障，请检查"
